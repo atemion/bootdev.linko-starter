@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -35,8 +36,8 @@ func Test_requestLogger(t *testing.T) {
 	// replace the .Skip() call with two checks to verify the log string and status code here
 	// If either doesn't match, use t.Errorf to report the failure with a helpful message.
 
-	if logBuffer.String() != expectedLogString { // Check if the log output matches the expected log string
-		t.Errorf("Expected log string %q, got %q", expectedLogString, logBuffer.String())
+	if !strings.HasPrefix(logBuffer.String(), expectedLogString) {
+		t.Errorf("Expected log prefix:\n%s\nGot:\n%s", expectedLogString, logBuffer.String())
 	}
 	if rr.Code != expectedStatusCode {
 		t.Errorf("Expected status code %d, got %d", expectedStatusCode, rr.Code)

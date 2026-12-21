@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"time"
 
 	"boot.dev/linko/internal/store"
 )
@@ -20,13 +23,11 @@ type server struct {
 }
 
 func newServer(store store.Store, port int, cancel context.CancelFunc, logger *slog.Logger) *server {
-	mux := http.NewServeMux()
-
-	// mux itself is a http.Handler, just pointing to further handlers according to the request path.
+	mux := http.NewServeMux() // mux itself is a http.Handler, just pointing to further handlers according to the request path.
 
 	srv := &http.Server{
 		Addr:    fmt.Sprintf(":%d", port),
-		Handler: requestLogger(logger)(mux),
+		Handler: setRequestID(requestLogger(logger)(mux)), // Wrap the mux with requestLogger and setRequestID middleware to log requests and set request IDs
 	}
 
 	s := &server{
@@ -48,9 +49,7 @@ func newServer(store store.Store, port int, cancel context.CancelFunc, logger *s
 }
 
 func (s *server) start() error {
-	ln, err := net.Listen("tcp", s.httpServer.Addr)
-
-	// net.Listen creates a TCP listener the "httpServer:Addr" and returns a ln net.Listener
+	ln, err := net.Listen("tcp", s.httpServer.Addr) // net.Listen creates a TCP listener the "httpServer:Addr" and returns a ln net.Listener
 
 	if err != nil {
 		return err
@@ -76,23 +75,98 @@ func (s *server) handlerShutdown(w http.ResponseWriter, r *http.Request) {
 	go s.cancel()
 }
 
-func requestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
-
-	// function(taking a logger) returns a function(taking a http.Handler) that returns a http.Handler
-
+func requestLogger(logger *slog.Logger) func(http.Handler) http.Handler { // function(taking a logger) returns a function(taking a http.Handler) that returns a http.Handler
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			next.ServeHTTP(w, r)
+			start := time.Now()
 
-			// Hands over the request to the next handler in the chain, which is mux (as defined in srv).
+			spyReader := &spyReadCloser{ReadCloser: r.Body} // Wrap the original request body with a spyReadCloser to track the number of bytes read
+			r.Body = spyReader
 
-			// logger.Info(fmt.Sprintf("Served request: %s %s", r.Method, r.URL.Path))
+			spyWriter := &spyResponseWriter{ResponseWriter: w} // Wrap the original ResponseWriter with a spyResponseWriter to track the number of bytes written and the status code
 
-			logger.Info("Served request",
+			logContext := &LogContext{}
+			r = r.WithContext(context.WithValue(r.Context(), logContextKey, logContext))
+
+			requestID := r.Header.Get("X-Request-ID")
+
+			next.ServeHTTP(spyWriter, r) // Hands over the request to the next handler in the chain, which is mux (as defined in srv).
+
+			attrs := []any{
 				"method", r.Method,
 				"path", r.URL.Path,
 				"client_ip", r.RemoteAddr,
-			)
+				"request_id", requestID,
+				"duration", time.Since(start),
+				slog.Int("request_body_bytes", spyReader.bytesRead),
+				slog.Int("response_status", spyWriter.statusCode),
+				slog.Int("response_body_bytes", spyWriter.bytesWritten),
+			}
+
+			if logContext.Username != "" {
+				attrs = append(attrs, "user", logContext.Username)
+			}
+			if logContext.Error != nil {
+				attrs = append(attrs, "error", logContext.Error)
+			}
+
+			logger.Info("Served request", attrs...)
 		})
 	}
+}
+
+type spyReadCloser struct { // Custom ReadCloser that wraps the original request body to track the number of bytes read
+	io.ReadCloser
+	bytesRead int
+}
+
+func (r *spyReadCloser) Read(p []byte) (int, error) { // Override the Read method to track the number of bytes read
+	n, err := r.ReadCloser.Read(p)
+	r.bytesRead += n
+	return n, err
+}
+
+type spyResponseWriter struct { // Custom ResponseWriter that wraps the original http.ResponseWriter to track the number of bytes written and the status code
+	http.ResponseWriter
+	bytesWritten int
+	statusCode   int
+}
+
+func (w *spyResponseWriter) Write(p []byte) (int, error) { // Override the Write method to track the number of bytes written and the status code
+	if w.statusCode == 0 {
+		w.statusCode = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.bytesWritten += n
+	return n, err
+}
+
+func (w *spyResponseWriter) WriteHeader(statusCode int) { // Override the WriteHeader method to track the status code
+	w.statusCode = statusCode
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+const logContextKey contextKey = "log_context" // Define a context key for storing log context information
+
+type LogContext struct { // Define a struct to hold log context information
+	Username string
+	Error    error
+}
+
+func httpError(ctx context.Context, w http.ResponseWriter, status int, err error) {
+	if logCtx, ok := ctx.Value(logContextKey).(*LogContext); ok {
+		logCtx.Error = err
+	}
+	http.Error(w, err.Error(), status)
+}
+
+func setRequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestID := r.Header.Get("X-Request-ID")
+		if requestID == "" {
+			requestID = rand.Text()
+		}
+		w.Header().Set("X-Request-ID", requestID)
+		next.ServeHTTP(w, r)
+	})
 }

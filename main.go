@@ -11,9 +11,13 @@ import (
 	"syscall"
 	"time"
 
+	"boot.dev/linko/internal/build"
 	"boot.dev/linko/internal/linkoerr"
 	"boot.dev/linko/internal/store"
+	"github.com/lmittmann/tint"
+	"github.com/mattn/go-isatty"
 	pkgerr "github.com/pkg/errors"
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 func main() {
@@ -37,18 +41,30 @@ func main() {
 
 func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir string, logFilePath string) int {
 
-	debugHandler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+	debugHandler := tint.NewTextHandler(os.Stderr, &tint.Options{
 		Level:       slog.LevelDebug,
 		ReplaceAttr: replaceAttr,
+		NoColor:     !isatty.IsTerminal(os.Stderr.Fd()) && !isatty.IsCygwinTerminal(os.Stderr.Fd()),
 	})
 
-	logFile, err := os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		slog.Error("failed to open log file", "error", err)
-		return 1
+	/*
+		logFile, err := os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			slog.Error("failed to open log file", "error", err)
+			return 1
+		}
+	*/
+
+	ljLogger := &lumberjack.Logger{
+		Filename:   logFilePath,
+		MaxSize:    1,
+		MaxAge:     28,
+		MaxBackups: 10,
+		LocalTime:  false,
+		Compress:   true,
 	}
-	defer logFile.Close()
-	infoHandler := slog.NewJSONHandler(logFile, &slog.HandlerOptions{
+
+	infoHandler := slog.NewJSONHandler(ljLogger, &slog.HandlerOptions{
 		Level:       slog.LevelInfo,
 		ReplaceAttr: replaceAttr,
 	})
@@ -56,7 +72,20 @@ func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir s
 	logger := slog.New(slog.NewMultiHandler(
 		debugHandler,
 		infoHandler,
-	))
+	)) // Create a new logger that writes to both debugHandler and infoHandler
+
+	logger = logger.With(
+		slog.String("git_sha", build.GitSHA),
+		slog.String("build_time", build.BuildTime),
+		slog.String("env", os.Getenv("ENV")),
+		slog.String("hostname", func() string {
+			hostname, err := os.Hostname()
+			if err != nil {
+				return "unknown"
+			}
+			return hostname
+		}()),
+	)
 
 	st, err := store.New(dataDir, logger)
 	if err != nil {
@@ -81,6 +110,7 @@ func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir s
 		logger.Error("server error", "error", serverErr)
 		return 1
 	}
+	ljLogger.Close() // Close the lumberjack logger to ensure all logs are flushed and resources are released
 	return 0
 }
 

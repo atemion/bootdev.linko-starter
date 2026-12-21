@@ -36,27 +36,31 @@ func (s *server) handlerLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handlerShortenLink(w http.ResponseWriter, r *http.Request) {
 	user, ok := r.Context().Value(UserContextKey).(string)
-	if !ok || user == "" {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if !ok || user == "" { // Check if the user is authenticated
+		httpError(r.Context(), w, http.StatusUnauthorized, errors.New("unauthorized"))
 		return
 	}
-	longURL := r.FormValue("url")
+	longURL := r.FormValue("url") // Get the long URL from the form value
 	if longURL == "" {
-		http.Error(w, "missing url parameter", http.StatusBadRequest)
+		httpError(r.Context(), w, http.StatusBadRequest, errors.New("missing url parameter"))
 		return
 	}
-	u, err := url.Parse(longURL)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		http.Error(w, "invalid URL: must include scheme (http/https) and host", http.StatusBadRequest)
-		return
-	}
-	if err := checkDestination(longURL); err != nil {
-		http.Error(w, fmt.Sprintf("invalid target URL: %v", err), http.StatusBadRequest)
-		return
-	}
-	shortCode, err := s.store.Create(r.Context(), longURL)
+	u, err := url.Parse(longURL) // Parse the long URL to validate its format
 	if err != nil {
-		http.Error(w, "failed to shorten URL", http.StatusInternalServerError)
+		httpError(r.Context(), w, http.StatusBadRequest, fmt.Errorf("invalid URL: %w", err))
+		return
+	}
+	if u.Scheme == "" || u.Host == "" { // Check if the URL has a valid scheme and host
+		httpError(r.Context(), w, http.StatusBadRequest, errors.New("invalid URL: missing scheme or host"))
+		return
+	}
+	if err := checkDestination(longURL); err != nil { // Check if the destination URL is reachable
+		httpError(r.Context(), w, http.StatusBadRequest, fmt.Errorf("invalid target URL: %w", err))
+		return
+	}
+	shortCode, err := s.store.Create(r.Context(), longURL) // Create a short code for the long URL using the store
+	if err != nil {
+		httpError(r.Context(), w, http.StatusInternalServerError, fmt.Errorf("failed to create short code: %w", err))
 		return
 	}
 	s.logger.Info("Successfully generated short code", "long_url", longURL, "short_code", shortCode)
@@ -69,16 +73,15 @@ func (s *server) handlerRedirect(w http.ResponseWriter, r *http.Request) {
 	longURL, err := s.store.Lookup(r.Context(), r.PathValue("shortCode"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			http.Error(w, "not found", http.StatusNotFound)
+			httpError(r.Context(), w, http.StatusNotFound, err)
 		} else {
-			s.logger.Error("failed to lookup URL", "error", err)
-			http.Error(w, "internal server error", http.StatusInternalServerError)
+			httpError(r.Context(), w, http.StatusInternalServerError, fmt.Errorf("failed to lookup URL: %w", err))
 		}
 		return
 	}
 	_, _ = bcrypt.GenerateFromPassword([]byte(longURL), bcrypt.DefaultCost)
 	if err := checkDestination(longURL); err != nil {
-		http.Error(w, "destination unavailable", http.StatusBadGateway)
+		httpError(r.Context(), w, http.StatusBadGateway, fmt.Errorf("destination unavailable: %w", err))
 		return
 	}
 
@@ -92,8 +95,7 @@ func (s *server) handlerRedirect(w http.ResponseWriter, r *http.Request) {
 func (s *server) handlerListURLs(w http.ResponseWriter, r *http.Request) {
 	codes, err := s.store.List(r.Context())
 	if err != nil {
-		s.logger.Error("failed to list URLs", "error", err)
-		http.Error(w, "failed to list URLs", http.StatusInternalServerError)
+		httpError(r.Context(), w, http.StatusInternalServerError, fmt.Errorf("failed to list URLs: %w", err))
 		return
 	}
 
