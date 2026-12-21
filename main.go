@@ -6,8 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -66,7 +68,7 @@ func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir s
 
 	infoHandler := slog.NewJSONHandler(ljLogger, &slog.HandlerOptions{
 		Level:       slog.LevelInfo,
-		ReplaceAttr: replaceAttr,
+		ReplaceAttr: replaceAttr, // Use the replaceAttr function to customize log attributes
 	})
 
 	logger := slog.New(slog.NewMultiHandler(
@@ -124,7 +126,26 @@ type multiError interface {
 	Unwrap() []error
 }
 
+var sensitiveKeys = []string{"user", "password", "key", "apikey", "secret", "pin", "creditcardno"}
+
 func replaceAttr(groups []string, a slog.Attr) slog.Attr {
+
+	if slices.Contains(sensitiveKeys, a.Key) {
+		return slog.String(a.Key, "[REDACTED]")
+	}
+
+	if a.Value.Kind() == slog.KindString {
+		str := a.Value.String()
+		parsedStr, err := url.Parse(str)
+		if err != nil {
+			return a
+		}
+		_, pwdSet := parsedStr.User.Password()
+		if pwdSet {
+			parsedStr.User = url.UserPassword(parsedStr.User.Username(), "[REDACTED]")
+			return slog.String(a.Key, parsedStr.String())
+		}
+	}
 	if a.Key == "error" {
 		err, ok := a.Value.Any().(error) // Check if the value is of type error
 		if !ok {

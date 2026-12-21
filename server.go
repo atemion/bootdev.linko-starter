@@ -95,7 +95,7 @@ func requestLogger(logger *slog.Logger) func(http.Handler) http.Handler { // fun
 			attrs := []any{
 				"method", r.Method,
 				"path", r.URL.Path,
-				"client_ip", r.RemoteAddr,
+				"client_ip", redactIP(r.RemoteAddr),
 				"request_id", requestID,
 				"duration", time.Since(start),
 				slog.Int("request_body_bytes", spyReader.bytesRead),
@@ -157,7 +157,12 @@ func httpError(ctx context.Context, w http.ResponseWriter, status int, err error
 	if logCtx, ok := ctx.Value(logContextKey).(*LogContext); ok {
 		logCtx.Error = err
 	}
-	http.Error(w, err.Error(), status)
+	msg := err.Error() // Default to the error message for the response body
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError:
+		msg = http.StatusText(status)
+	}
+	http.Error(w, msg, status) // Send the HTTP error response with the appropriate status code and message
 }
 
 func setRequestID(next http.Handler) http.Handler {
@@ -169,4 +174,19 @@ func setRequestID(next http.Handler) http.Handler {
 		w.Header().Set("X-Request-ID", requestID)
 		next.ServeHTTP(w, r)
 	})
+}
+
+func redactIP(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return host
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return fmt.Sprintf("%d.%d.%d.x", ip4[0], ip4[1], ip4[2])
+	}
+	return ip.String()
 }
